@@ -144,6 +144,7 @@ router.put("/update", async (req, res) => {
   }
   try {
     await db.update(id, data);
+    if ("name" in data || "remark" in data) await WindowService.refreshWindowLabels([id]);
     res.send(resOk({ msg: `修改环境ID${id}数据成功` }));
   } catch (err) {
     res.send(resFail(err.message));
@@ -222,6 +223,7 @@ router.post("/batchOpRemark", async (req, res) => {
   }
   try {
     await db.batchOpRemark(data);
+    await WindowService.refreshWindowLabels(data.ids);
     res.send(resOk({ data: null }));
   } catch (error) {
     res.send(resFail(error.message));

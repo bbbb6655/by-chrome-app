@@ -6,10 +6,12 @@ const badgeHtml = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <style>
   body { margin:0; display:flex; justify-content:flex-end; font:600 12px/18px "Microsoft YaHei UI",sans-serif; }
-  div { display:flex; align-items:center; gap:7px; min-width:0; padding:3px 9px 3px 4px;
+  div { display:flex; align-items:center; gap:8px; min-width:0; padding:3px 10px;
     background:#162c46; color:#fff; border:1px solid #ffffff66; border-radius:8px; }
-  b { padding:0 6px; color:#102942; background:#85e1db; border-radius:5px; white-space:nowrap; }
-  span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  b, span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  b { color:#85e1db; }
+  span { border-left:1px solid #ffffff55; padding-left:8px; }
+  span:empty { display:none; }
 </style><div><b></b><span></span></div></html>`;
 
 export default class WindowBadge {
@@ -33,7 +35,7 @@ export default class WindowBadge {
     this.timer = null;
     this.badge?.destroy();
     this.badge = null;
-    this.current = null;
+    this.label = null;
   }
 
   async refresh() {
@@ -52,7 +54,7 @@ export default class WindowBadge {
     const rect = screen.screenToDipRect(null, {
       x: info.left, y: info.top, width: info.right - info.left, height: info.bottom - info.top
     });
-    const width = Math.max(80, Math.min(240, rect.width - 180));
+    const width = Math.max(80, Math.min(720, rect.width - 180));
     const x = rect.x + rect.width - width - 148;
     const y = rect.y + 10;
     this.busy = true;
@@ -68,14 +70,14 @@ export default class WindowBadge {
       }
       const badge = this.badge;
       if (!badge) return;
-      if (this.current !== item) {
+      const label = JSON.stringify([item.name || "未命名", item.remark?.trim() || ""]);
+      if (this.label !== label) {
         badge.hide();
         await badge.webContents.executeJavaScript(`
-          document.querySelector("b").textContent = ${JSON.stringify("#" + item.id)};
-          document.querySelector("span").textContent = ${JSON.stringify(item.name || "未命名")};
+          [document.querySelector("b").textContent, document.querySelector("span").textContent] = ${label};
         `);
         if (badge.isDestroyed()) return;
-        this.current = item;
+        this.label = label;
       }
       if (this.api.getForegroundWindow() !== hwnd || this.windows.get(item.id) !== item) return;
       const bounds = badge.getBounds();

@@ -139,6 +139,19 @@ class WindowService {
     return { opening: [...this.opening], running: [...this.windows.keys()] };
   }
 
+  // 以保存后的实际值为准，兼容单条编辑、批量追加和批量覆盖。
+  async refreshWindowLabels(ids) {
+    const active = ids.map(Number).filter(id => this.windows.has(id) || this.opening.has(id));
+    if (!active.length) return;
+    await this.mutex.runExclusive(async () => {
+      const rows = await dbDao("window").select("id", "name", "remark").whereIn("id", active);
+      for (const row of rows) {
+        const item = this.windows.get(row.id);
+        if (item) Object.assign(item, { name: row.name, remark: row.remark });
+      }
+    }).catch(err => logger.error(`刷新环境标识失败: ${err.message}`));
+  }
+
   async focusWindow(id) {
     const item = this.windows.get(id);
     if (!item || item.child.exitCode !== null || item.child.signalCode !== null) return false;
@@ -494,7 +507,7 @@ class WindowService {
       }
 
       child = spawn(chromeEXE, launchParamter, { stdio: "ignore" });
-      const item = { id: wid, child, pid: child.pid, name: winData.name, chromePort };
+      const item = { id: wid, child, pid: child.pid, name: winData.name, remark: winData.remark, chromePort };
       let startError;
       child.on("error", err => {
         startError = err;
