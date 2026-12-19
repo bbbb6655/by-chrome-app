@@ -311,7 +311,11 @@ const calculateTableHeight = () => {
 // 定义WS事件类型与处理函数的映射
 const eventHandlers = {
 
+  windowCloseResult: (res) => {
+    if (res.code === 200) tableData.value = tableData.value.filter(row => row.id !== res.id);
+  },
   windowOpenResult: (res) => {
+    if (res.code !== 200) return;
     const index = tableData.value.findIndex((row) => row.id === res.id);
     //不存在才添加
     if (index === -1) {

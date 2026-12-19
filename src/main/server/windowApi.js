@@ -243,12 +243,17 @@ router.get("/openList", async (req, res) => {
   }
 });
 
+// 提供运行状态快照，用于补偿丢失的窗口消息。
+router.get("/status", (req, res) => {
+  res.send(resOk({ data: WindowService.getWindowStatus() }));
+});
+
 /**
  * 打开环境
  */
 router.post("/open", async (req, res) => {
   const { ids } = req.body;
-  if (ids) {
+  if (Array.isArray(ids) && ids.length) {
     //后台运行
     WindowService.batchOpen(ids);
     res.send(resOk({ data: null }));

@@ -473,6 +473,7 @@ import {
   getProxyListApi,
   getTagListApi,
   getWindowListApi,
+  getWindowStatusApi,
   openWinListApi,
   resetWinApi,
   testProxyByIdApi, updateConfigApi,
@@ -1147,10 +1148,33 @@ function openWin(ids) {
     data.push(row.id);
     row.status = 100;
   });
-  batchOpenWinApi({ ids: data }).then(res => {
-
+  batchOpenWinApi({ ids: data }).catch(() => {
+    for (const row of result) {
+      if (row.status === 100) row.status = 0;
+    }
   });
+}
 
+// 用主进程的排队和运行列表校正状态，避免丢失推送后按钮一直转圈。
+let statusTimer;
+let checkingStatus = false;
+async function refreshWindowStatus() {
+  if (checkingStatus) return;
+  const rows = tableData.value.filter(row => row.status === 100 || row.status === 1)
+    .map(row => ({ row, status: row.status }));
+  if (!rows.length) return;
+  checkingStatus = true;
+  try {
+    const { data } = await getWindowStatusApi();
+    for (const { row, status } of rows) {
+      if (row.status !== status) continue;
+      row.status = data.running.includes(row.id) ? 1 : data.opening.includes(row.id) ? 100 : 0;
+    }
+  } catch (error) {
+    console.warn("暂时无法获取窗口状态", error.message);
+  } finally {
+    checkingStatus = false;
+  }
 }
 
 
@@ -1344,14 +1368,9 @@ const eventHandlers = {
     }
   },
   windowOpenResult: (res) => {
-
-    if (res.code === 200) {
-      console.log("监听WS回调", res);
-      const index = tableData.value.findIndex((row) => row.id === res.id);
-      if (index !== -1) {
-        tableData.value[index].status = res.status;
-      }
-    } else {
+    const row = tableData.value.find(item => item.id === res.id);
+    if (row) row.status = res.status;
+    if (res.code !== 200) {
       ElNotification({
         title: "打开环境失败",
         message: res.msg,
@@ -1392,6 +1411,7 @@ const calculateTableHeight = () => {
 
 
 onMounted(() => {
+  statusTimer = setInterval(refreshWindowStatus, 5000);
   calculateTableHeight();
   // 监听窗口大小改变事件
   window.addEventListener("resize", calculateTableHeight);
@@ -1402,6 +1422,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearInterval(statusTimer);
   // 移除窗口大小改变事件监听器，防止内存泄漏
   window.removeEventListener("resize", calculateTableHeight);
   Object.entries(eventHandlers).forEach(([eventType, handler]) => {

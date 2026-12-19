@@ -13,7 +13,7 @@ import * as ProxyChain from "proxy-chain";
 import { ProxyService } from "./ProxyService";
 import { ProxyDB } from "../db/ProxyDB";
 
-import puppeteer from "puppeteer";
+import { setTimeout as delay } from "node:timers/promises";
 import { EventType, uIOhook, UiohookKey } from "uiohook-napi";
 import { Mutex } from "async-mutex";
 import { dbDao } from "../db/DbDao";
@@ -54,6 +54,7 @@ class WindowService {
 
   constructor() {
     this.windows = new Map();
+    this.opening = new Set();
     this.masterHwnd = null; //主句柄
     this.masterDipWindow = null; //DIP屏幕大小
     this.syncWindows = []; //从属
@@ -117,80 +118,62 @@ class WindowService {
    * @returns {Promise<void>}
    */
   async batchOpen(ids) {
-    //根据ID降序启动
-    ids.sort((a, b) => b - a);
-    for (const id of ids) {
-      await this._openWindow(id);
-      //等待等待，让子弹飞一会
-      await new Promise(resolve => setTimeout(resolve, 2000));
+    // 先登记整批排队的环境，避免重复点击时再次启动。
+    const queue = [...new Set(ids.map(Number))].filter(id => !this.opening.has(id));
+    queue.sort((a, b) => b - a);
+    for (const id of queue) this.opening.add(id);
+    for (const id of queue) {
+      try {
+        await this._openWindow(id);
+      } finally {
+        this.opening.delete(id);
+      }
+      if (id !== queue[queue.length - 1]) await delay(2000);
     }
   }
 
-  /**
-   * 批量关闭
-   * @param ids
-   * @returns {Promise<void>}
-   */
-  async batchClose(ids) {
-    if (this.windows.size === 0) {
-      return;
-    }
-    const release = await this.mutex.acquire();
-    try {
-      if (ids) {
-        for (const id of ids) {
-          const item = this.windows.get(id);
-          if (item) {
-            try {
-              const browserURL = `http://${this.HOST}:${item.chromePort}`;
-              logger.info(`批量关闭--浏览器 环境信息:${item}  URL:${browserURL}`);
-              const browser = await puppeteer.connect({ browserURL, defaultViewport: null });
-              await browser?.close();
-            } catch (error) {
-              logger.error(`批量关闭---浏览器异常 ${error.message}`);
-            }
-            //进行强制能出
-            try {
-              process.kill(item.pid);
-            } catch (e) {
-              logger.error(`进程 ${item.pid} 已退出`);
-            }
+  getWindowStatus() {
+    return { opening: [...this.opening], running: [...this.windows.keys()] };
+  }
 
-            //窗口同步中
-            if (this.isSyncing) {
-              if (item.isMaster) { //关闭的是主控
-                await this._stopSync(); //停止同步
-              } else {
-                //删除从属窗口
-                this.syncWindows = this.syncWindows.filter(hwnd => hwnd !== item.hwnd);
-              }
-            }
-            this.windows.delete(id);
-            //等待等待，让子弹飞一会
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            WSService.broadcast({
-              type: "windowCloseResult", data: {
-                id: id,
-                code: 200,
-                status: 0
-              }
-            });
-          }
-        }
-        if (this.windows.size === 0) {
-          this.windows.clear();
-          await this._stopSync();
-          clearLockedPorts();
-        }
-      } else {
-        logger.info(`关闭全部环境`);
-        await this.closeAll();
-      }
-    } catch (err) {
-      logger.error(`关闭窗口异常, ${err.message}`);
-    } finally {
-      release();
+  async batchClose(ids) {
+    return this.mutex.runExclusive(() => this.closeAll(ids));
+  }
+
+  // 只终止助手持有的子进程，避免根据旧 PID 误关其他窗口。
+  async _terminate(child) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child.kill("SIGKILL")) throw new Error("无法结束 Chrome 进程");
+    await new Promise((resolve, reject) => {
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        child.off("exit", onExit);
+        reject(new Error("等待 Chrome 退出超时"));
+      }, 5000);
+      child.once("exit", onExit);
+    });
+  }
+
+  async _onClosed(item) {
+    // 手动关闭、批量关闭、旧进程延迟退出共用一次清理。
+    const { id, hwnd } = item;
+    if (this.windows.get(id) !== item) return;
+    this.windows.delete(id);
+    this.windowRects.delete(hwnd);
+    this.syncWindows = this.syncWindows.filter(h => h !== hwnd);
+    if (this.masterHwnd === hwnd || !this.windows.size) {
+      this.lastMasterId = 0;
+      await this._stopSync();
     }
+    if (!this.windows.size) clearLockedPorts();
+    await this.winDB.update(id, {
+      status: 0,
+      closedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
+    }).catch(err => logger.error(`保存关闭状态失败 id=${id}: ${err.message}`));
+    WSService.broadcast({ type: "windowCloseResult", data: { id, code: 200, status: 0 } });
   }
 
   /**
@@ -345,39 +328,28 @@ class WindowService {
    * 全部关闭
    * @returns {Promise<void>}
    */
-  async closeAll() {
-    try {
-      for (const [, data] of this.windows) {
-        try {
-          const browserURL = `http://${this.HOST}:${data.chromePort}`;
-          logger.info(`全部关闭--浏览器 ${browserURL}`);
-          const browser = await puppeteer.connect({ browserURL, defaultViewport: null });
-          await browser?.close();
-        } catch (error) {
-          logger.error(`全部关闭---浏览器异常 ${error.message}`);
-        }
-        //进行强制退出
-        try {
-          process.kill(data.pid);
-        } catch (e) {
-          logger.error(`进程 ${data.pid} 已退出 e:${e.message}`);
-        }
+  async closeAll(ids) {
+    const targets = ids ? [...new Set(ids.map(Number))] : [...this.windows.keys()];
+    await Promise.all(targets.map(async id => {
+      const item = this.windows.get(id);
+      if (!item) return;
+      try {
+        await this._terminate(item.child);
+        await this._onClosed(item);
+      } catch (err) {
+        logger.error(`关闭窗口失败 id=${id}: ${err.message}`);
         WSService.broadcast({
-          type: "windowCloseResult", data: {
-            id: data.id,
-            code: 200,
-            status: 0
-          }
+          type: "windowCloseResult", data: { id, code: 400, status: 1, msg: err.message }
         });
       }
-      this.windows.clear();
-      this.lastMasterId = 0;
-      await this._stopSync();
-      clearLockedPorts();
-    } catch (err) {
+    }));
+  }
 
-    }
-
+  _notifyOpened({ id, hwnd, pid, name, chromePort }) {
+    WSService.broadcast({
+      type: "windowOpenResult",
+      data: { id, hwnd, pid, name, chromePort, code: 200, status: 1, master: id === this.lastMasterId }
+    });
   }
 
   /**
@@ -388,24 +360,17 @@ class WindowService {
    */
   async _openWindow(id) {
     const release = await this.mutex.acquire();
-    //存在就不能启动
-    if (this.windows.get(id)) {
-      return null;
-    }
     try {
-      const winData = await this.winDB.getById(id);
-      if (!winData) {
-        //判断环境
-        WSService.broadcast({
-          type: "windowOpenResult", data: {
-            id: id,
-            code: 400,
-            status: 0,
-            msg: "环境ID不存在"
-          }
-        });
-        return null;
+      const current = this.windows.get(id);
+      if (current) {
+        if (current.child.exitCode === null && current.child.signalCode === null) {
+          this._notifyOpened(current);
+          return;
+        }
+        await this._onClosed(current);
       }
+      const winData = await this.winDB.getById(id);
+      if (!winData) throw new Error("环境ID不存在");
       const config = await this.configDB.getConfig();
       //缓存基础路径
       const cachePathDir = config.cachePath ? config.cachePath : this.appPath;
@@ -440,41 +405,20 @@ class WindowService {
         try {
           execSync(`chmod -R 755 "${cachePathDir}"`);
         } catch (error) {
-          logger.error(`Failed to set permissions: ${error}`);
-          return null;
+          throw new Error(`缓存目录权限设置失败: ${error.message}`);
         }
       }
 
       const chromeEXE = config.chromePath ? config.chromePath : this.chromePath;
-      //判断浏览器是否存在
-      if (!fs.existsSync(chromeEXE)) {
-        WSService.broadcast({
-          type: "windowOpenResult", data: {
-            id: id,
-            code: 400,
-            status: 0,
-            msg: "chrome浏览器不存在"
-          }
-        });
-        logger.error("chrome浏览器不存在");
-        return null;
-      }
-      //保存状态为启动中
+      if (!fs.existsSync(chromeEXE)) throw new Error("Chrome 浏览器不存在");
       await this.winDB.update(id, { status: 100 });
-
-      //进行启动
       await this._startChrome(winData, chromeEXE, profileDir);
     } catch (err) {
-      logger.error(`打开窗口失败, ${err.message}`);
-      //保存状态失败
-      await this.winDB.update(id, { status: -1 });
+      logger.error(`打开窗口失败 id=${id}: ${err.message}`);
+      await this.winDB.update(id, { status: 0 })
+        .catch(error => logger.error(`恢复窗口状态失败 id=${id}: ${error.message}`));
       WSService.broadcast({
-        type: "windowOpenResult", data: {
-          id: id,
-          code: 400,
-          status: -1,
-          msg: `启动失败 err: ${err.message}`
-        }
+        type: "windowOpenResult", data: { id, code: 400, status: 0, msg: err.message }
       });
     } finally {
       release();
@@ -493,44 +437,7 @@ class WindowService {
   async _startChrome(winData, chromeEXE, profileDir) {
 
     const chromePort = await this.getAvailablePort();
-    let wid = winData.id;
-    let finalProxy;
-    let proxyServer;
-    let ipInfo;
-    //判断是否绑定代理
-    if (winData.proxyId && winData.ip) {
-      //获取IP信息
-      ipInfo = await this.proxyService.getIpInfo(winData.ip);
-
-      if (ipInfo) {
-        //后台更新代理信息
-        await this.proxyDB.update(winData.proxyId, ipInfo);
-      }
-      try {
-        //启动代理服务
-        if (winData.type.toLowerCase() === "socks5") {
-          const proxyInstance = await this.createSocksProxy(winData);
-          finalProxy = proxyInstance.proxyUrl;
-          proxyServer = proxyInstance.proxyServer;
-        } else if (winData.type.toLowerCase() === "http") {
-          const proxyInstance = await this.createHttpProxy(winData);
-          finalProxy = proxyInstance.proxyUrl;
-          proxyServer = proxyInstance.proxyServer;
-        }
-      } catch (error) {
-        logger.error(`打开浏览器配置代理失败  ${error.message}`);
-      }
-
-    }
-
-    logger.info(`打开环境的信息 ${winData}`);
-    /**
-     * --lang	设置浏览器的语言	语言代码（如 zh-CN）
-     * --accept-lang	设置浏览器接受的语言	语言代码（如 zh-CN,en-US）
-     * --timezone	设置时区	时区（如Asia/Shanghai, UTC）
-     * --proxy-server	设置代理	http, socks代理(不支持密码验证)
-     */
-
+    const wid = winData.id;
     let fingerprint = JSON.parse(winData.fingerprint);
 
     if (!fingerprint || !fingerprint.screen) {
@@ -543,126 +450,73 @@ class WindowService {
       `--remote-debugging-port=${chromePort}`, //端口号
       `--user-data-dir=${profileDir}`, //缓存文件
       "--no-default-browser-check", //禁用默认浏览器
+      "--disable-background-mode", // 关闭最后一个窗口后退出进程
       "--no-first-run",  //不是首次运行
       "--restore-last-session" //恢复上次关闭页面
     ];
 
 
-    if (finalProxy) {
-      launchParamter.push(`--proxy-server=${finalProxy}`);
-      launchParamter.push(`--lang=${ipInfo.language}`);
-      launchParamter.push(`--accept-lang=${ipInfo.language}`);
-      launchParamter.push(`--timezone=${ipInfo.timezone}`);
-    }
-
-    logger.info(`chrome启动参数：${launchParamter}`);
-
-    let chromeInstance;
+    let proxy;
+    let child;
     try {
-      chromeInstance = spawn(chromeEXE, launchParamter);// 让 Chrome 在独立进程中运行
-    } catch (error) {
-      logger.error("定位无法启动日志");
-      logger.error(`spawn 启动Chrome实例失败 ${error.message}`);
-    }
-    if (!chromeInstance) {
-      WSService.broadcast({
-        type: "windowOpenResult", data: {
-          id: wid,
-          code: 400,
-          status: -1,
-          msg: `启动Chrome实例失败`
-        }
-      });
-      return;
-    }
-
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    const pid = chromeInstance.pid;
-    let hwnd = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      hwnd = await this._getWindowHandleFromPid(pid);
-      if (hwnd) break;
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-    logger.info(`打印启动窗口信息  id:${winData.id},hwnd: ${hwnd} pid: ${pid} chromePort:${chromePort} `);
-    if (hwnd) {
-      //保存启动列表
-      const launchChromeInstanc = {
-        id: wid,
-        hwnd: hwnd,
-        pid: pid,
-        name: winData.name,
-        chromePort: chromePort,
-        master: false
-      };
-
-      //缓存到本地
-      this.windows.set(wid, launchChromeInstanc);
-
-      //保存状态为成功
-      await this.winDB.update(wid,
-        { status: 1, openedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))") });
-
-      //再推送
-      WSService.broadcast({
-        type: "windowOpenResult", data: {
-          id: wid,
-          hwnd: hwnd,
-          pid: pid,
-          name: winData.name,
-          chromePort: chromePort,
-          code: 200,
-          status: 1,
-          master: false
-        }
-      });
-
-      chromeInstance.on("close", async (code) => {
-        logger.info(`监听到 Chrome 进程已退出，代码: ${code}`);
-        if (proxyServer) {
-          if (winData.type.toLowerCase() === "socks5") {
-            proxyServer.close(() => {
-              logger.info("关闭 Socks代理服务");
-            });
-          } else if (winData.type.toLowerCase() === "http") {
-            proxyServer.close(true, () => {
-              logger.info("关闭 http代理服务");
-            });
+      if (winData.proxyId && winData.ip) {
+        const ipInfo = await this.proxyService.getIpInfo(winData.ip);
+        if (ipInfo) await this.proxyDB.update(winData.proxyId, ipInfo);
+        const type = winData.type.toLowerCase();
+        if (type === "socks5") proxy = await this.createSocksProxy(winData);
+        if (type === "http") proxy = await this.createHttpProxy(winData);
+        if (proxy) {
+          launchParamter.push(`--proxy-server=${proxy.proxyUrl}`);
+          if (ipInfo) {
+            launchParamter.push(`--lang=${ipInfo.language}`, `--accept-lang=${ipInfo.language}`,
+              `--timezone=${ipInfo.timezone}`);
           }
         }
-        WSService.broadcast({
-          type: "windowCloseResult", data: {
-            id: wid,
-            code: 200,
-            status: 0
-          }
-        });
-        //保存状态关闭
-        await this.winDB.update(wid, {
-          status: 0,
-          closedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
-        });
+      }
 
-
+      child = spawn(chromeEXE, launchParamter, { stdio: "ignore" });
+      const item = { id: wid, child, pid: child.pid, name: winData.name, chromePort };
+      let startError;
+      child.on("error", err => {
+        startError = err;
+        logger.error(`Chrome 进程异常 id=${wid}: ${err.message}`);
       });
-    } else {
-      WSService.broadcast({
-        type: "windowOpenResult", data: {
-          id: wid,
-          code: 400,
-          status: -1,
-          msg: `启动失败获取窗口句柄失败`
+      child.once("exit", () => {
+        this.mutex.runExclusive(() => this._onClosed(item))
+          .catch(err => logger.error(`清理窗口失败 id=${wid}: ${err.message}`));
+      });
+
+      // 启动时就监听退出，避免快速关窗错过事件。限制等待时间，防止阻塞后续环境。
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        await delay(200);
+        if (startError) throw startError;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error("Chrome 在窗口就绪前已退出，请重新打开");
         }
+        item.hwnd = await this._getWindowHandleFromPid(child.pid);
+        if (item.hwnd) break;
+      }
+      if (!item.hwnd) throw new Error("等待 Chrome 窗口超时，请重新打开");
+      await this.winDB.update(wid, {
+        status: 1, openedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
       });
-      try {
-        //启动获取失败
-        execSync(`taskkill /PID ${chromeInstance.pid} /F`);
-      } catch (err) {
-        logger.error(`启动获取失败 强杀进程 出错, ${err.message}`);
+      this.windows.set(wid, item);
+      this._notifyOpened(item);
+    } catch (err) {
+      await this._terminate(child).catch(error => logger.error(error.message));
+      throw err;
+    } finally {
+      if (proxy) {
+        const closeProxy = () => {
+          if (proxy.proxyServer) proxy.proxyServer.close();
+          else ProxyChain.closeAnonymizedProxy(proxy.proxyUrl, true).catch(err => logger.error(err.message));
+        };
+        if (child?.pid && child.exitCode === null && child.signalCode === null) child.once("exit", closeProxy);
+        else closeProxy();
       }
     }
   }
-
 
   /**
    * 获取主窗口的句柄，只针对Chrome有效
@@ -672,7 +526,7 @@ class WindowService {
    */
   async _getWindowHandleFromPid(pid) {
     const win = windowApi.enumMainWindows(pid);
-    if (win != null) {
+    if (win?.pid === pid && win.className === "Chrome_WidgetWin_1") {
       return win.hwnd;
     }
     return null;
@@ -1122,7 +976,7 @@ class WindowService {
   /**
    * 创建HTTP代理
    * @param winData
-   * @returns {Promise<{proxyServer: Server, proxyUrl: string}>}
+   * @returns {Promise<{proxyUrl: string}>}
    */
   async createHttpProxy(winData) {
     const listenPort = await getPort({ port: portNumbers(this.lastProxyPort, 40000) });
@@ -1132,21 +986,8 @@ class WindowService {
       port: listenPort
     });
 
-    const proxyServer = new ProxyChain.Server({
-      port: listenPort
-    });
-    // 监听错误事件
-    proxyServer.on("error", (error) => {
-      logger.error(`代理服务器启动失败  e: ${error.message}`);
-    });
-
-
     this.lastProxyPort = listenPort + 1;
-
-    return {
-      proxyServer,
-      proxyUrl: newProxyUrl
-    };
+    return { proxyUrl: newProxyUrl };
   }
 
   /**

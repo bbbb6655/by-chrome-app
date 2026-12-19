@@ -210,6 +210,12 @@ export const batchDelProxyApi = async (ids) => {
   });
 };
 
+export const getWindowStatusApi = () => request({
+  url: "/window/status",
+  method: "get",
+  timeout: 5000
+});
+
 export const batchOpenWinApi = async (ids) => {
   return request({
     url: "/window/open",

@@ -190,7 +190,7 @@ export class ProxyService {
     if (ip) {
       try {
         // 调用 ip-api.com，指定返回经纬度字段
-        const response = await axios.get(`http://ip-api.com/json/${ip}?fields=status,message,countryCode,country,regionName,city,timezone,lat,lon`);
+        const response = await axios.get(`http://ip-api.com/json/${ip}?fields=status,message,countryCode,country,regionName,city,timezone,lat,lon`, { timeout: 5000, signal: AbortSignal.timeout(5000) });
         const data = response.data;
         // 检查查询是否成功
         if (data.status !== "success") {
@@ -214,7 +214,7 @@ export class ProxyService {
         try {
           logger.error(`使用ip-api查询异常  error: ${error.message}`);
           //ipapi.co（免费）
-          const response = await axios.get(`https://ipapi.co/${ip}/json/`);
+          const response = await axios.get(`https://ipapi.co/${ip}/json/`, { timeout: 5000, signal: AbortSignal.timeout(5000) });
           const data = response.data;
           if (data && data.timezone) {
             const lang = this.getLanguage(data.country); //语言
