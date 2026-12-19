@@ -4,6 +4,7 @@ import { app } from "electron";
 import WSService from "./WSService";
 import WindowBadge from "./WindowBadge";
 import fs from "fs";
+import os from "node:os";
 import path from "path";
 import { execSync, spawn } from "child_process";
 import logger from "../../logger/logger";
@@ -16,7 +17,7 @@ import { ProxyDB } from "../db/ProxyDB";
 
 import { setTimeout as delay } from "node:timers/promises";
 import { EventType, uIOhook, UiohookKey } from "uiohook-napi";
-import { Mutex } from "async-mutex";
+import { Mutex, Semaphore } from "async-mutex";
 import { dbDao } from "../db/DbDao";
 
 
@@ -55,9 +56,11 @@ class WindowService {
 
   constructor() {
     this.windows = new Map();
-    this.badge = new WindowBadge(this.windows, windowApi);
+    this.powerFile = path.join(app.getPath("userData"), "background-power-saving");
+    this.powerSaving = fs.existsSync(this.powerFile);
+    this.badge = new WindowBadge(this.windows, windowApi, pid => this._updatePriority(pid));
     app.on("before-quit", () => this.badge.stop());
-    this.opening = new Set();
+    this.opening = new Map();
     this.masterHwnd = null; //主句柄
     this.masterDipWindow = null; //DIP屏幕大小
     this.syncWindows = []; //从属
@@ -76,8 +79,10 @@ class WindowService {
     this.proxyService = new ProxyService();
     //自定义窗口大小
     this.lastDiyWH = null;
-    //锁
-    this.mutex = new Mutex();
+    // 所有批次共享启动名额，同一环境的打开、关闭和退出回调按顺序执行。
+    this.launchSlots = new Semaphore(3);
+    this.windowLocks = new Map();
+    this.portLock = new Mutex();
 
     // 开发环境: 返回项目根目录（如 src/）
     // 生产环境: 返回应用安装目录（如 /Applications/ 或 C:\Program Files\）
@@ -124,32 +129,81 @@ class WindowService {
     // 先登记整批排队的环境，避免重复点击时再次启动。
     const queue = [...new Set(ids.map(Number))].filter(id => !this.opening.has(id));
     queue.sort((a, b) => b - a);
-    for (const id of queue) this.opening.add(id);
-    for (const id of queue) {
+    await Promise.all(queue.map(async id => {
+      const task = { cancelled: false };
+      this.opening.set(id, task);
       try {
-        await this._openWindow(id);
+        await this.launchSlots.runExclusive(() => {
+          if (!task.cancelled) return this._withWindowLock(id, () => this._openWindow(id, task));
+        });
       } finally {
-        this.opening.delete(id);
+        if (this.opening.get(id) === task) this.opening.delete(id);
       }
-      if (id !== queue[queue.length - 1]) await delay(2000);
+    }));
+  }
+
+  async _withWindowLock(id, action) {
+    const lock = this.windowLocks.get(id) || new Mutex();
+    this.windowLocks.set(id, lock);
+    try {
+      return await lock.runExclusive(action);
+    } finally {
+      if (!lock.isLocked() && this.windowLocks.get(id) === lock) this.windowLocks.delete(id);
     }
   }
 
   getWindowStatus() {
-    return { opening: [...this.opening], running: [...this.windows.keys()] };
+    return { opening: [...this.opening.keys()], running: [...this.windows.keys()] };
+  }
+
+  setPowerSaving(enabled) {
+    if (enabled) fs.writeFileSync(this.powerFile, "1");
+    else fs.rmSync(this.powerFile, { force: true });
+    this.powerSaving = enabled;
+    const hwnd = windowApi.getForegroundWindow();
+    this._updatePriority(hwnd ? windowApi.getHwndInfo(hwnd).pid : null, true);
+  }
+
+  // 只调整助手启动的 Chrome 主进程。切回前台、启用同步或关闭节能时恢复原优先级。
+  _updatePriority(pid, force = false) {
+    const active = this.powerSaving && !this.isSyncing;
+    if (!force && (!active || this.foregroundPid === pid)) return;
+    this.foregroundPid = pid;
+    for (const item of this.windows.values()) {
+      if (item.child.exitCode !== null || item.child.signalCode !== null) continue;
+      try {
+        if (active && item.pid !== pid) {
+          if (item.originalPriority !== undefined) continue;
+          const priority = os.getPriority(item.pid);
+          const lower = os.constants.priority.PRIORITY_BELOW_NORMAL;
+          if (priority >= lower) continue;
+          os.setPriority(item.pid, lower);
+          item.originalPriority = priority;
+        } else if (item.originalPriority !== undefined) {
+          os.setPriority(item.pid, item.originalPriority);
+          delete item.originalPriority;
+        }
+      } catch (err) {
+        logger.warn(`调整环境 ${item.id} 的进程优先级失败: ${err.message}`);
+      }
+    }
   }
 
   // 以保存后的实际值为准，兼容单条编辑、批量追加和批量覆盖。
   async refreshWindowLabels(ids) {
     const active = ids.map(Number).filter(id => this.windows.has(id) || this.opening.has(id));
     if (!active.length) return;
-    await this.mutex.runExclusive(async () => {
+    try {
+      await Promise.all(active.filter(id => this.windowLocks.has(id))
+        .map(id => this.windowLocks.get(id).waitForUnlock()));
       const rows = await dbDao("window").select("id", "name", "remark").whereIn("id", active);
       for (const row of rows) {
         const item = this.windows.get(row.id);
         if (item) Object.assign(item, { name: row.name, remark: row.remark });
       }
-    }).catch(err => logger.error(`刷新环境标识失败: ${err.message}`));
+    } catch (err) {
+      logger.error(`刷新环境标识失败: ${err.message}`);
+    }
   }
 
   async focusWindow(id) {
@@ -166,7 +220,7 @@ class WindowService {
   }
 
   async batchClose(ids) {
-    return this.mutex.runExclusive(() => this.closeAll(ids));
+    return this.closeAll(ids);
   }
 
   // 只终止助手持有的子进程，避免根据旧 PID 误关其他窗口。
@@ -199,7 +253,7 @@ class WindowService {
     }
     if (!this.windows.size) {
       this.badge.stop();
-      clearLockedPorts();
+      if (!this.opening.size) clearLockedPorts();
     }
     await this.winDB.update(id, {
       status: 0,
@@ -361,20 +415,32 @@ class WindowService {
    * @returns {Promise<void>}
    */
   async closeAll(ids) {
-    const targets = ids ? [...new Set(ids.map(Number))] : [...this.windows.keys()];
-    await Promise.all(targets.map(async id => {
-      const item = this.windows.get(id);
-      if (!item) return;
-      try {
-        await this._terminate(item.child);
-        await this._onClosed(item);
-      } catch (err) {
-        logger.error(`关闭窗口失败 id=${id}: ${err.message}`);
-        WSService.broadcast({
-          type: "windowCloseResult", data: { id, code: 400, status: 1, msg: err.message }
-        });
+    const targets = new Set(ids ? ids.map(Number) : [...this.windows.keys(), ...this.opening.keys()]);
+    await Promise.all([...targets].map(id => {
+      const task = this.opening.get(id);
+      if (task) {
+        task.cancelled = true;
+        this.opening.delete(id);
       }
+      return this._withWindowLock(id, () => this._closeWindow(id, task));
     }));
+  }
+
+  async _closeWindow(id, task) {
+    const item = this.windows.get(id);
+    if (!item) {
+      if (task) WSService.broadcast({ type: "windowCloseResult", data: { id, code: 200, status: 0 } });
+      return;
+    }
+    try {
+      await this._terminate(item.child);
+      await this._onClosed(item);
+    } catch (err) {
+      logger.error(`关闭窗口失败 id=${id}: ${err.message}`);
+      WSService.broadcast({
+        type: "windowCloseResult", data: { id, code: 400, status: 1, msg: err.message }
+      });
+    }
   }
 
   _notifyOpened({ id, hwnd, pid, name, chromePort }) {
@@ -390,8 +456,8 @@ class WindowService {
    * @returns {Promise<null>}
    * @private
    */
-  async _openWindow(id) {
-    const release = await this.mutex.acquire();
+  async _openWindow(id, task) {
+    if (task.cancelled) return;
     try {
       const current = this.windows.get(id);
       if (current) {
@@ -444,16 +510,15 @@ class WindowService {
       const chromeEXE = config.chromePath ? config.chromePath : this.chromePath;
       if (!fs.existsSync(chromeEXE)) throw new Error("Chrome 浏览器不存在");
       await this.winDB.update(id, { status: 100 });
-      await this._startChrome(winData, chromeEXE, profileDir);
+      await this._startChrome(winData, chromeEXE, profileDir, task);
     } catch (err) {
-      logger.error(`打开窗口失败 id=${id}: ${err.message}`);
       await this.winDB.update(id, { status: 0 })
         .catch(error => logger.error(`恢复窗口状态失败 id=${id}: ${error.message}`));
+      if (task.cancelled) return;
+      logger.error(`打开窗口失败 id=${id}: ${err.message}`);
       WSService.broadcast({
         type: "windowOpenResult", data: { id, code: 400, status: 0, msg: err.message }
       });
-    } finally {
-      release();
     }
 
   }
@@ -466,9 +531,9 @@ class WindowService {
    * @returns {Promise<void>}
    * @private
    */
-  async _startChrome(winData, chromeEXE, profileDir) {
+  async _startChrome(winData, chromeEXE, profileDir, task) {
 
-    const chromePort = await this.getAvailablePort();
+    const chromePort = await this.portLock.runExclusive(() => this.getAvailablePort());
     const wid = winData.id;
     let fingerprint = JSON.parse(winData.fingerprint);
 
@@ -506,6 +571,7 @@ class WindowService {
         }
       }
 
+      if (task.cancelled) throw new Error("已取消启动");
       child = spawn(chromeEXE, launchParamter, { stdio: "ignore" });
       const item = { id: wid, child, pid: child.pid, name: winData.name, remark: winData.remark, chromePort };
       let startError;
@@ -514,7 +580,7 @@ class WindowService {
         logger.error(`Chrome 进程异常 id=${wid}: ${err.message}`);
       });
       child.once("exit", () => {
-        this.mutex.runExclusive(() => this._onClosed(item))
+        this._withWindowLock(wid, () => this._onClosed(item))
           .catch(err => logger.error(`清理窗口失败 id=${wid}: ${err.message}`));
       });
 
@@ -522,6 +588,7 @@ class WindowService {
       const deadline = Date.now() + 15000;
       while (Date.now() < deadline) {
         await delay(200);
+        if (task.cancelled) throw new Error("已取消启动");
         if (startError) throw startError;
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error("Chrome 在窗口就绪前已退出，请重新打开");
@@ -534,6 +601,7 @@ class WindowService {
         status: 1, openedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
       });
       this.windows.set(wid, item);
+      this.foregroundPid = null;
       this.badge.start();
       this._notifyOpened(item);
     } catch (err) {
@@ -669,6 +737,7 @@ class WindowService {
     if (!this.isSyncing) return;
     try {
       this.isSyncing = false;
+      this.foregroundPid = null;
       uIOhook.stop();
       this.syncWindows = [];
       this.windowRects.clear();
@@ -707,6 +776,7 @@ class WindowService {
 
     this.syncWindows = syncHwnds.filter(hwnd => hwnd !== masterHwnd && hwnd !== null);
     this.isSyncing = true;
+    if (this.powerSaving) this._updatePriority(null, true);
     logger.info(`Starting sync: Master HWND: ${this.masterHwnd}, Sync HWNDs: ${this.syncWindows}`);
     this._startEventListeners();
   }

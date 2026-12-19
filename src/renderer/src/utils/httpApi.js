@@ -210,6 +210,10 @@ export const batchDelProxyApi = async (ids) => {
   });
 };
 
+export const setWindowPinnedApi = (id, pinned) => request({
+  url: "/window/pin", method: "put", data: { id, pinned }
+});
+
 export const getWindowStatusApi = () => request({
   url: "/window/status",
   method: "get",

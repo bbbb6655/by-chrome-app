@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('set-port', (event, portData) => callback(portData))
   },
   invoke: (channel, ...args) => {
-    const allowedChannels = ['common-choose-path', 'window-focus']
+    const allowedChannels = ['common-choose-path', 'window-focus', 'background-power-saving']
     if (!allowedChannels.includes(channel)) {
       throw new Error(`非法 IPC 通道: ${channel}`)
     }

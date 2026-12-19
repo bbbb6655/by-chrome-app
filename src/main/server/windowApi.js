@@ -30,6 +30,19 @@ router.get("/list", async (req, res) => {
     res.send(resFail(err.message));
   }
 });
+router.put("/pin", async (req, res) => {
+  const { id, pinned } = req.body || {};
+  if (!Number.isInteger(id) || typeof pinned !== "boolean") {
+    return res.send(resFail("请选择环境及置顶状态"));
+  }
+  try {
+    await db.setPinned(id, pinned);
+    res.send(resOk({}));
+  } catch (err) {
+    res.send(resFail(err.message));
+  }
+});
+
 /**
  * 根据ID获取环境信息
  */

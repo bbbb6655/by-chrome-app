@@ -32,6 +32,11 @@ export class WindowDB {
     await dbDao("window").update("status", 0);
   }
 
+  async setPinned(id, pinned) {
+    const count = await dbDao("window").where({ id }).update({ pinnedAt: pinned ? Date.now() : null });
+    if (!count) throw new Error("该环境不存在");
+  }
+
   async resetWinStatus(id) {
     await dbDao("window").where("id", id).update({
       status: 0,
@@ -63,6 +68,7 @@ export class WindowDB {
       // 动态选择字段
       const windowFields = [
         "window.id",
+        "window.pinnedAt",
         "window.name",
         "window.groupId",
         "window.proxyId",
@@ -93,10 +99,12 @@ export class WindowDB {
       ];
       eq = eq.select([...windowFields, ...groupFields, ...proxyFields]);
 
-      // 排序
+      // 在分页之前排序，最后置顶的环境排在最前。
+      eq = eq.orderBy("window.pinnedAt", "desc");
       if (orderBy && orderBy !== "") {
         eq = eq.orderBy(`window.${orderBy}`, desc);
       }
+      if (orderBy !== "id") eq = eq.orderBy("window.id", "desc");
 
       // 分页
       const offset = (Math.max(pageNum, 1) - 1) * Math.max(pageSize, 1);

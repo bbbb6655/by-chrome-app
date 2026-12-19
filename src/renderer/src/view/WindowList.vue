@@ -55,7 +55,8 @@
                 />
               </el-select>
 
-              <el-input v-if="selectParam.isInput" v-model="queryParams.val" style="width: 100px" placeholder="为空"
+              <el-input v-if="selectParam.isInput" v-model="queryParams.val" style="width: 100px"
+                        :placeholder="queryParams.column === 'name' ? '' : '为空'"
                         clearable
                         :disabled="queryParams.op===null||queryParams.op===''" />
               <el-select
@@ -129,10 +130,16 @@
             :default-sort="defaultSort"
             @sort-change="handleSortChange" stripe>
     <el-table-column type="selection" width="45" />
-    <el-table-column fixed prop="id" align="left" label="ID/环境" min-width="90"
+    <el-table-column fixed prop="id" align="left" label="ID/环境" min-width="112"
                      sortable="custom">
       <template #default="scope">
         <el-tag type="primary" size="small">{{ scope.row.id }}</el-tag>
+        <el-button link size="small" style="margin-left: 5px"
+                   :type="scope.row.pinnedAt ? 'warning' : 'primary'"
+                   :title="scope.row.pinnedAt ? '取消置顶' : '置顶到列表最前'"
+                   :disabled="pinning" @click.stop="togglePin(scope.row)">
+          {{ scope.row.pinnedAt ? '取消置顶' : '置顶' }}
+        </el-button>
         <br>
         <el-text type="info" size="small">{{ scope.row.profile }}</el-text>
       </template>
@@ -477,6 +484,7 @@ import {
   getTagListApi,
   getWindowListApi,
   getWindowStatusApi,
+  setWindowPinnedApi,
   resetWinApi,
   testProxyByIdApi, updateConfigApi,
   updateWindowApi
@@ -549,7 +557,7 @@ const data = reactive({
   queryParams: {
     pageNum: 1,
     pageSize: 100,
-    column: "",
+    column: "name",
     op: "",
     val: "",
     orderBy: "id",
@@ -680,6 +688,8 @@ const onQuery1 = () => {
     selectParam.value.opArr = [];
   }
 };
+
+onQuery1();
 
 const onQuery2 = () => {
   if (!queryParams.value.op || queryParams.value.op === "") {
@@ -1070,16 +1080,29 @@ function getTableData(query) {
   let data = { ...query };
   if (checkedOpen.value) {
     data = { status: 1, pageNum: query.pageNum, pageSize: query.pageSize };
-  } else if (data.column !== "" && data.op !== "") {
+  } else if (data.column && data.op && (data.column !== "name" || data.val?.trim())) {
     data[data.column] = data.val;
   }
   delete data.val;
   delete data.column;
-  getWindowListApi(data).then(res => {
+  return getWindowListApi(data).then(res => {
     loading.value = false;
     tableData.value = res.data;
     total.value = res.total;
   });
+}
+
+const pinning = ref(false);
+async function togglePin(row) {
+  if (pinning.value) return;
+  pinning.value = true;
+  try {
+    await setWindowPinnedApi(row.id, !row.pinnedAt);
+    queryParams.value.pageNum = 1;
+    await getTableData(queryParams.value);
+  } finally {
+    pinning.value = false;
+  }
 }
 
 // 多选框选中数据
@@ -1317,10 +1340,9 @@ function handleQuery() {
 
 /** 重置按钮操作 */
 function resetQuery() {
-  queryParams.value.column = "";
-  queryParams.value.op = "";
-  queryParams.value.val = "";
-  console.log("重置按钮操作");
+  checkedOpen.value = false;
+  queryParams.value.column = "name";
+  onQuery1();
   handleQuery();
 }
 

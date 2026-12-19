@@ -69,6 +69,7 @@ class ByDB {
         table.string("name").notNullable(); //自定义名称
         table.string("profile").notNullable(); //随机生成环境名称/也是缓存文件夹名称
         table.integer("status").defaultTo(0); //状态 0未运行 -1打开异常  1打开成功
+        table.integer("pinnedAt"); // 置顶时间，空值表示未置顶
         table.string("dir");  //缓存文件路径
         table.text("fingerprint");  //指纹信息
         table.text("cookie");  //缓存
@@ -80,6 +81,9 @@ class ByDB {
       });
       logger.info("Window table created successfully");
     } else {
+      if (!await dbDao.schema.hasColumn("window", "pinnedAt")) {
+        await dbDao.schema.alterTable("window", table => table.integer("pinnedAt"));
+      }
       logger.info("Window表初始化成功");
     }
   }

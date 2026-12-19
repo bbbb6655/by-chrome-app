@@ -143,6 +143,12 @@
 
     <H4>浏览器设置</H4>
 
+    <el-space style="margin-bottom: 12px">
+      <el-switch v-model="powerSaving" :disabled="savingPower" @change="savePowerSaving" />
+      <span>后台节能</span>
+      <el-text size="small" type="info">降低后台浏览器的进程优先级，切回前台或同步时自动恢复。</el-text>
+    </el-space>
+
     <div class="mt-4">
       <el-input
         v-model="configData.cachePath"
@@ -201,6 +207,19 @@ import { ElMessage } from "element-plus";
 
 
 const router = useRouter();
+const powerSaving = ref(false);
+const savingPower = ref(true);
+async function savePowerSaving(enabled) {
+  savingPower.value = true;
+  try {
+    powerSaving.value = await window.electronAPI.invoke("background-power-saving", enabled);
+  } catch {
+    powerSaving.value = !enabled;
+    ElMessage.error("无法保存后台节能设置");
+  } finally {
+    savingPower.value = false;
+  }
+}
 // 表单数据
 const data = reactive({
   tagForm: {
@@ -387,6 +406,10 @@ const calculateTableHeight = () => {
   tableHeight.value = windowHeight - headerHeight - footerHeight - 45;
 };
 onMounted(() => {
+  window.electronAPI.invoke("background-power-saving").then(enabled => {
+    powerSaving.value = enabled;
+    savingPower.value = false;
+  }).catch(() => ElMessage.error("无法读取后台节能设置"));
   calculateTableHeight();
   getData();
   // 监听窗口大小改变事件
@@ -401,6 +424,7 @@ onUnmounted(() => {
 </script>
 <style scoped>
 .fixed-cont {
+  overflow-y: auto;
   margin-top: 10px;
   padding: 10px;
   border-radius: 10px;

@@ -18,6 +18,15 @@ import WSService from "./server/service/WSService";
 import WindowService from "./server/service/WindowService";
 import getPort from "./server/utlis/getPort";
 
+// 再次双击入口时唤起原窗口，避免重复初始化数据库和监听端口。
+if (!app.requestSingleInstanceLock()) app.exit(0);
+app.on("second-instance", () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
+
 const dao = new ByDB();
 //初始化WEB服务器
 const server = express();
@@ -164,7 +173,6 @@ function createWindow() {
   mainWindow.on("close", (e) => {
     if (isQuitting) {
       tray.destroy();
-      WindowService.closeAll();
       WSService.stop();
       mainWindow = null;
     } else {
@@ -229,8 +237,10 @@ function createTray() {
     },
     {
       label: "退出",
-      click: () => {
+      click: async () => {
+        if (isQuitting) return;
         isQuitting = true;
+        await WindowService.closeAll();
         app.quit();
       }
     }
@@ -249,7 +259,7 @@ function createTray() {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // Set app user model id for windows
   electronApp.setAppUserModelId("com.electron");
 
@@ -266,11 +276,16 @@ app.whenReady().then(() => {
     if (event.sender !== mainWindow?.webContents) return false;
     return WindowService.focusWindow(id);
   });
+  ipcMain.handle("background-power-saving", (event, enabled) => {
+    if (event.sender !== mainWindow?.webContents) return false;
+    if (typeof enabled === "boolean") WindowService.setPowerSaving(enabled);
+    return WindowService.powerSaving;
+  });
 
 
+  await dao.initDatabase();
   createWindow();
   createTray();
-  dao.initDatabase();
   app.on("activate", function() {
     // On macOS it's common to re-create a window in the app when the
     // dock icon is clicked and there are no other windows open.

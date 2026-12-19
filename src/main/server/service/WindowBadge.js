@@ -15,41 +15,59 @@ const badgeHtml = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 </style><div><b></b><span></span></div></html>`;
 
 export default class WindowBadge {
-  constructor(windows, api) {
+  constructor(windows, api, onForeground) {
     this.windows = windows;
     this.api = api;
+    this.onForeground = onForeground;
   }
 
   start() {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      this.refresh().catch(err => {
+    const tick = async () => {
+      const timer = this.timer;
+      try {
+        const changed = await this.refresh();
+        if (timer !== this.timer) return;
+        // 切换或移动时快速跟随，静止后减少原生窗口查询和跨进程通信。
+        this.interval = changed ? 150 : Math.min(750, this.interval + 150);
+        this.timer = setTimeout(tick, this.interval);
+      } catch (err) {
+        if (timer !== this.timer) return;
         this.stop();
         logger.error(`显示环境标识失败: ${err.message}`);
-      });
-    }, 200);
+      }
+    };
+    this.interval = 150;
+    this.timer = setTimeout(tick, this.interval);
   }
 
   stop() {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = null;
     this.badge?.destroy();
     this.badge = null;
     this.label = null;
+    this.position = null;
   }
 
   async refresh() {
     if (this.busy) return;
     const hwnd = this.api.getForegroundWindow();
     const info = hwnd && this.api.getHwndInfo(hwnd);
+    this.onForeground(info?.pid);
     const item = info?.className === "Chrome_WidgetWin_1" && !info.parentHwnd &&
-      [...this.windows.values()].find(win => win.pid === info.pid && win.child.exitCode === null &&
-        win.child.signalCode === null);
+      this.findWindow(info.pid);
     if (!item || !info.isVisible || !Number.isFinite(info.left) || info.style & 0x20000000) {
-      if (this.badge?.isVisible()) this.badge.hide();
+      if (this.position) {
+        this.badge?.hide();
+        this.position = null;
+        return true;
+      }
       return;
     }
 
+    const position = [hwnd, info.left, info.top, info.right, info.bottom].join(",");
+    if (this.position === position && this.name === item.name && this.remark === item.remark) return;
     // Chrome 句柄给出物理像素，Electron 窗口按屏幕缩放后的坐标定位。
     const rect = screen.screenToDipRect(null, {
       x: info.left, y: info.top, width: info.right - info.left, height: info.bottom - info.top
@@ -73,6 +91,7 @@ export default class WindowBadge {
       const label = JSON.stringify([item.name || "未命名", item.remark?.trim() || ""]);
       if (this.label !== label) {
         badge.hide();
+        this.position = null;
         await badge.webContents.executeJavaScript(`
           [document.querySelector("b").textContent, document.querySelector("span").textContent] = ${label};
         `);
@@ -85,8 +104,18 @@ export default class WindowBadge {
         badge.setBounds({ x, y, width, height: 26 });
       }
       if (!badge.isVisible()) badge.showInactive();
+      this.position = position;
+      this.name = item.name;
+      this.remark = item.remark;
+      return true;
     } finally {
       this.busy = false;
+    }
+  }
+
+  findWindow(pid) {
+    for (const win of this.windows.values()) {
+      if (win.pid === pid && win.child.exitCode === null && win.child.signalCode === null) return win;
     }
   }
 }

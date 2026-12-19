@@ -5,7 +5,6 @@ import { ref, reactive } from 'vue';
 export const useWebSocketStore = defineStore("websocket", () => {
   const socket = ref(null);
   const isConnected = ref(false);
-  const messageQueue = reactive([]);
   const callbacks = reactive({});
 
   // 初始化 WebSocket 连接
@@ -20,7 +19,6 @@ export const useWebSocketStore = defineStore("websocket", () => {
 
     socket.value.onmessage = (event) => {
       const res = parseMessage(event.data);
-      messageQueue.push(res);
 
       if (res.type && callbacks[res.type]) {
         callbacks[res.type].forEach(cb => cb(res.data));
@@ -87,7 +85,6 @@ export const useWebSocketStore = defineStore("websocket", () => {
     connect,
     socket,
     isConnected,
-    messageQueue,
     send,
     on,
     off
