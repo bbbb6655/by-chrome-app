@@ -548,6 +548,8 @@ class WindowService {
       `--user-data-dir=${profileDir}`, //缓存文件
       "--no-default-browser-check", //禁用默认浏览器
       "--disable-background-mode", // 关闭最后一个窗口后退出进程
+      // 单独恢复标签页仍会在关窗时清理会话 Cookie，让 Chrome 默认续接会话。
+      "--enable-features=SessionRestoreInfobar:continue_session/true",
       "--no-first-run",  //不是首次运行
       "--restore-last-session" //恢复上次关闭页面
     ];
