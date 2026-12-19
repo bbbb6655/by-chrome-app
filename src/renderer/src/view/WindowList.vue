@@ -220,12 +220,15 @@
       </template>
     </el-table-column>
 
-    <el-table-column fixed="right" align="center" label="操作" min-width="150">
+    <el-table-column fixed="right" align="center" label="操作" width="188">
       <template #default="scope">
         <el-space>
           <el-button type="primary" v-if="scope.row.status===0" @click="openWin([scope.row.id])">打开</el-button>
           <el-button type="warning" v-else-if="scope.row.status===-1" @click="resetWin(scope.row)">异常</el-button>
-          <el-button type="danger" v-else-if="scope.row.status===1" @click="closeWin([scope.row.id])">关闭</el-button>
+          <template v-else-if="scope.row.status===1">
+            <el-button type="primary" plain @click="focusWin(scope.row.id)">定位</el-button>
+            <el-button type="danger" @click="closeWin([scope.row.id])">关闭</el-button>
+          </template>
           <el-button type="success" v-else-if="scope.row.status===100" loading>打开中</el-button>
           <el-button type="info" v-else @click="resetWin(scope.row)">未知</el-button>
 
@@ -445,7 +448,7 @@
       style="float:right;"
       v-model:current-page="queryParams.pageNum"
       v-model:page-size="queryParams.pageSize"
-      :page-sizes="[10, 20, 30, 50]"
+      :page-sizes="[10, 20, 30, 50, 100]"
       size="small"
       layout="total,sizes, prev, pager, next"
       :total="total"
@@ -474,7 +477,6 @@ import {
   getTagListApi,
   getWindowListApi,
   getWindowStatusApi,
-  openWinListApi,
   resetWinApi,
   testProxyByIdApi, updateConfigApi,
   updateWindowApi
@@ -546,7 +548,7 @@ const data = reactive({
 
   queryParams: {
     pageNum: 1,
-    pageSize: 10,
+    pageSize: 100,
     column: "",
     op: "",
     val: "",
@@ -1066,7 +1068,9 @@ function handleSortChange(column, prop, order) {
 
 function getTableData(query) {
   let data = { ...query };
-  if (data.column !== "" && data.op !== "") {
+  if (checkedOpen.value) {
+    data = { status: 1, pageNum: query.pageNum, pageSize: query.pageSize };
+  } else if (data.column !== "" && data.op !== "") {
     data[data.column] = data.val;
   }
   delete data.val;
@@ -1123,15 +1127,17 @@ function batchOpenWin() {
 
 
 function getOpenList() {
-  if (checkedOpen.value) {
-    openWinListApi().then(res => {
-      tableData.value = res.data;
-      total.value = res.total;
-    });
-  } else {
-    getTableData(queryParams.value);
-  }
+  queryParams.value.pageNum = 1;
+  getTableData(queryParams.value);
+}
 
+async function focusWin(id) {
+  try {
+    const focused = await window.electronAPI.invoke("window-focus", id);
+    if (!focused) ElMessage.warning("未能切换窗口，请确认该环境仍在运行");
+  } catch {
+    ElMessage.error("定位失败，请刷新环境列表后重试");
+  }
 }
 
 function openWin(ids) {
@@ -1320,18 +1326,12 @@ function resetQuery() {
 
 //改变每页查看数量
 const handleSizeChange = (val) => {
-  if (checkedOpen.value) {
-    return;
-  }
   queryParams.value.pageSize = val;
   queryParams.value.pageNum = 1;
   getTableData(queryParams.value);
 };
 //分页
 const handleCurrentChange = (val) => {
-  if (checkedOpen.value) {
-    return;
-  }
   getTableData(queryParams.value);
 };
 const onCheckProxy = (row) => {

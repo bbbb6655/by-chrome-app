@@ -1,0 +1,90 @@
+import { BrowserWindow, screen } from "electron";
+import logger from "../../logger/logger";
+
+// 全部环境共用一个只读标识，不修改网页、标签标题或浏览器配置。
+const badgeHtml = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  body { margin:0; display:flex; justify-content:flex-end; font:600 12px/18px "Microsoft YaHei UI",sans-serif; }
+  div { display:flex; align-items:center; gap:7px; min-width:0; padding:3px 9px 3px 4px;
+    background:#162c46; color:#fff; border:1px solid #ffffff66; border-radius:8px; }
+  b { padding:0 6px; color:#102942; background:#85e1db; border-radius:5px; white-space:nowrap; }
+  span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+</style><div><b></b><span></span></div></html>`;
+
+export default class WindowBadge {
+  constructor(windows, api) {
+    this.windows = windows;
+    this.api = api;
+  }
+
+  start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      this.refresh().catch(err => {
+        this.stop();
+        logger.error(`显示环境标识失败: ${err.message}`);
+      });
+    }, 200);
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    this.timer = null;
+    this.badge?.destroy();
+    this.badge = null;
+    this.current = null;
+  }
+
+  async refresh() {
+    if (this.busy) return;
+    const hwnd = this.api.getForegroundWindow();
+    const info = hwnd && this.api.getHwndInfo(hwnd);
+    const item = info?.className === "Chrome_WidgetWin_1" && !info.parentHwnd &&
+      [...this.windows.values()].find(win => win.pid === info.pid && win.child.exitCode === null &&
+        win.child.signalCode === null);
+    if (!item || !info.isVisible || !Number.isFinite(info.left) || info.style & 0x20000000) {
+      if (this.badge?.isVisible()) this.badge.hide();
+      return;
+    }
+
+    // Chrome 句柄给出物理像素，Electron 窗口按屏幕缩放后的坐标定位。
+    const rect = screen.screenToDipRect(null, {
+      x: info.left, y: info.top, width: info.right - info.left, height: info.bottom - info.top
+    });
+    const width = Math.max(80, Math.min(240, rect.width - 180));
+    const x = rect.x + rect.width - width - 148;
+    const y = rect.y + 10;
+    this.busy = true;
+    try {
+      if (!this.badge) {
+        this.badge = new BrowserWindow({
+          width, height: 26, x, y, frame: false, transparent: true, show: false,
+          focusable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false,
+          webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false }
+        });
+        this.badge.setIgnoreMouseEvents(true);
+        await this.badge.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(badgeHtml));
+      }
+      const badge = this.badge;
+      if (!badge) return;
+      if (this.current !== item) {
+        badge.hide();
+        await badge.webContents.executeJavaScript(`
+          document.querySelector("b").textContent = ${JSON.stringify("#" + item.id)};
+          document.querySelector("span").textContent = ${JSON.stringify(item.name || "未命名")};
+        `);
+        if (badge.isDestroyed()) return;
+        this.current = item;
+      }
+      if (this.api.getForegroundWindow() !== hwnd || this.windows.get(item.id) !== item) return;
+      const bounds = badge.getBounds();
+      if (bounds.x !== x || bounds.y !== y || bounds.width !== width) {
+        badge.setBounds({ x, y, width, height: 26 });
+      }
+      if (!badge.isVisible()) badge.showInactive();
+    } finally {
+      this.busy = false;
+    }
+  }
+}

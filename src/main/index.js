@@ -262,6 +262,10 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on("ping", () => logger.info("pong"));
+  ipcMain.handle("window-focus", (event, id) => {
+    if (event.sender !== mainWindow?.webContents) return false;
+    return WindowService.focusWindow(id);
+  });
 
 
   createWindow();

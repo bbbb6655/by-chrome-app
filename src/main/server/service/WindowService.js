@@ -2,6 +2,7 @@ import { WindowDB } from "../db/WindowDB";
 import { ConfigDB } from "../db/ConfigDB";
 import { app } from "electron";
 import WSService from "./WSService";
+import WindowBadge from "./WindowBadge";
 import fs from "fs";
 import path from "path";
 import { execSync, spawn } from "child_process";
@@ -54,6 +55,8 @@ class WindowService {
 
   constructor() {
     this.windows = new Map();
+    this.badge = new WindowBadge(this.windows, windowApi);
+    app.on("before-quit", () => this.badge.stop());
     this.opening = new Set();
     this.masterHwnd = null; //主句柄
     this.masterDipWindow = null; //DIP屏幕大小
@@ -136,6 +139,19 @@ class WindowService {
     return { opening: [...this.opening], running: [...this.windows.keys()] };
   }
 
+  async focusWindow(id) {
+    const item = this.windows.get(id);
+    if (!item || item.child.exitCode !== null || item.child.signalCode !== null) return false;
+    // 同一环境可能开了多个窗口，原窗口关掉后重新按进程查找。
+    const hwnd = await this._getWindowHandleFromPid(item.pid);
+    if (!hwnd || this.windows.get(id) !== item) return false;
+    const info = windowApi.getHwndInfo(hwnd);
+    if (info.pid !== item.pid || !info.isVisible) return false;
+    // 仅还原最小化窗口，保留原来的最大化状态。
+    if (info.style & 0x20000000) windowApi.showWindow(hwnd, SW_RESTORE);
+    return windowApi.setForegroundWindow(hwnd) || windowApi.getForegroundWindow() === hwnd;
+  }
+
   async batchClose(ids) {
     return this.mutex.runExclusive(() => this.closeAll(ids));
   }
@@ -168,7 +184,10 @@ class WindowService {
       this.lastMasterId = 0;
       await this._stopSync();
     }
-    if (!this.windows.size) clearLockedPorts();
+    if (!this.windows.size) {
+      this.badge.stop();
+      clearLockedPorts();
+    }
     await this.winDB.update(id, {
       status: 0,
       closedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
@@ -502,6 +521,7 @@ class WindowService {
         status: 1, openedAt: dbDao.raw("(strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))")
       });
       this.windows.set(wid, item);
+      this.badge.start();
       this._notifyOpened(item);
     } catch (err) {
       await this._terminate(child).catch(error => logger.error(error.message));

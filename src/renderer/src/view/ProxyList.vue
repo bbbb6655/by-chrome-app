@@ -199,7 +199,7 @@
       style="float:right;"
       v-model:current-page="queryParams.pageNum"
       v-model:page-size="queryParams.pageSize"
-      :page-sizes="[10, 20, 30, 50]"
+      :page-sizes="[10, 20, 30, 50, 100]"
       size="small"
       layout="total,sizes, prev, pager, next"
       :total="total"
@@ -232,7 +232,7 @@ const data = reactive({
   form: {},
   queryParams: {
     pageNum: 1,
-    pageSize: 10,
+    pageSize: 100,
     ip: null,
     op: '=',
     checkStatus: null,
